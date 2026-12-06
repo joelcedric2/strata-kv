@@ -1,0 +1,30 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Model weights, caches, and raw benchmark outputs
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+models/
+runs/
+*.nsys-rep
+*.sqlite
+
+# Raw PDFs (keep compact markdown Paper Cards in git; ignore large binary PDFs)
+literature/**/pdfs/*.pdf
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+scripts/bench_mode.sh
+AGENTS.md
