@@ -1,20 +1,64 @@
 # StrataKV
 
-**Long-Context (`100k+` Token) LLM Inference on Constrained Hardware via Tiered, Quantized, and Query-Aware KV-Cache Management — plus a Live-Verified JAX/Pallas TPU Kernel.**
-
-StrataKV treats GPU VRAM/HBM, Host RAM, and NVMe SSD as a single, physics-driven memory hierarchy to push `1.5B → 14B` models to `65k–100k+` context lengths inside a strict **`~3.2 GiB` VRAM ceiling**, while pairing every optimization with hardware roofline accounting and live TPU execution on Google Cloud `TPU v5 lite` (`v5e-1`).
+**StrataKV lets everyday laptops—and Google Cloud TPUs—read massive documents (65,000 to 100,000+ words) with large AI models without running out of memory.**
 
 ---
 
-## Verified Highlights
+## Why This Matters (In Plain English)
+
+### The Problem
+When you ask an AI model to read a whole codebase, a 200-page report, or a long legal contract (~100,000 tokens), it builds a giant temporary scratchpad of "notes" (called the **KV cache**) so it remembers everything it read.
+
+Even before the AI writes its first word back to you, that scratchpad explodes past the graphics card's fast memory (**VRAM**). On a typical 4 GB laptop GPU, standard tools (`PyTorch` / `Hugging Face`) either crash immediately (`Out of Memory`) or crawl at less than a word every couple of seconds because they have to haul that entire scratchpad back and forth from system RAM for every single word generated.
+
+### What StrataKV Does
+Think of your **GPU as a tiny kitchen counter** (4 GB, ultra-fast), **System RAM as the pantry** (14–16 GB, slower to walk back and forth), and the **NVMe SSD as basement storage**. Standard AI systems try to put the entire buffet on the tiny counter at once—or walk back to the pantry for all 100,000 ingredients to cook a single bite.
+
+StrataKV re-organizes the kitchen into three layers:
+1. **Shrink the notes (`4-bit` KV quantization):** Packs the AI's reading notes into ~4× smaller space with virtually zero loss in reading comprehension (`KL = 0.0015` vs uncompressed 16-bit—while also proving empirically why shrinking all the way down to `2-bit` breaks accuracy).
+2. **Only fetch the ingredients needed right now (`Query-Aware Sparse Paging + GPU Cache`):** Instead of carrying all 100,000 tokens across the slow cable on every generated word, StrataKV scores which memory pages matter for the current question (`Quest`), keeps a fast cache of hot pages on the GPU, and summarizes far-away pages using fast-multipole centroids (`H-CD2`).
+3. **Rotate big recipe books cleanly (`Tiered 4-bit Weight Streaming`):** For `7B` and `14B` models whose model weights themselves exceed 4 GB, StrataKV streams layer weights asynchronously alongside the KV cache so peak VRAM stays around **`3.1–3.2 GiB`**.
+4. **Proven on Google Cloud TPUs too (`Part B`):** Ported the compressed memory layout into a custom **JAX + Pallas** TPU kernel verified live on a Google Cloud `TPU v5 lite` (`v5e-1`) chip.
+
+### The Outcome
+- **Breaks the crash wall:** Models up to `7B` finish `100,006`-token needle-in-a-haystack tests with **`100%` accuracy** (`3.19 GiB` VRAM), and `14B` reaches **`65,552` tokens** with **`100%` accuracy** (`3.14 GiB` VRAM), where standard Hugging Face execution crashes immediately or at `2k` tokens.
+- **Up to `10.12×` faster than standard RAM offloading** on the 4 GB GPU, with `97.27%` top-1 agreement and matching `WikiText-2` perplexity vs `FP16`.
+- **`3.88×` faster and `2.91×` smaller on live Cloud TPU:** Our VMEM-fused Pallas kernel compiles cleanly on Google Cloud `TPU v5e` (`JAX 0.11.2`), shrinks HBM memory **`2.91×`**, and outperforms naive XLA `4-bit` unpacking by **`3.88×`** at `100k` tokens.
+
+---
+
+## Research Foundations & Cross-Disciplinary Ideas
+
+StrataKV combines established ML systems literature with techniques adapted from **physics, biology, electrical engineering, and geology**:
+
+### Foundational CS Papers ([`18` distilled Paper Cards](literature/INDEX.md))
+- **PagedAttention (`vLLM`):** Breaks the scratchpad into fixed-size pages instead of one giant contiguous block, eliminating memory fragmentation.
+- **KIVI:** Asymmetric `4-bit` quantization—compressing Keys per-channel and Values per-token—so "outlier" channels aren't destroyed.
+- **Quest:** Tracks per-page min/max bounding boxes to estimate which memory pages matter most for the current query before transferring them over PCIe.
+- **TriForce:** Lossless self-speculative decoding that drafts multiple candidate tokens using only the GPU-resident cache (`1.99×` verified speedup on `1.5B`).
+- **FlexGen & AirLLM:** Roofline-driven CPU↔GPU offloading schedules and layer-by-layer weight streaming.
+- **JAX / Pallas Mosaic:** Custom TPU kernel tiling locked to TPU `VMEM`'s `(8*k, 128)` matrix/vector lane constraints.
+
+### Cross-Disciplinary Techniques Adapted & Tested ([hypothesis log](knowledge/CROSS_DISCIPLINARY_HYPOTHESES.md))
+- **Computational Physics (*Fast Multipole Method* → `H-CD2`):** In astrophysics, instead of computing gravitational forces between every distant star individually, you group far-away clusters into a single center-of-mass summary ("monopole"). StrataKV applies this to attention: it fetches exact `4-bit` pages for the top relevant memories and approximates the far-away unselected pages by their page-centroid Key/Value summary.
+  - *Outcome:* Cut sparse attention **KL divergence by `8.9%`** vs standard `Quest` on `WikiText-2` (`3B`, `ΔPPL = +0.0008`), and reduced sparse output relative L2 error across `32k–100k` tokens by **`89.5× → 142.8×`** on live TPU (`EXP-010`).
+- **Plant Biology (*Physarum* Slime-Mold Co-Access Networks → `H-CD4`):** Slime molds reinforce nutrient tubes between food sources that frequently co-activate. We tested tracking which KV pages tend to be retrieved together and prefetching co-occurring neighbors.
+  - *Outcome (honest trade-off):* Reached **`1.279 tok/s` (`6.34×`)** at `65.5k` on `14B`, while on `3B` continuous prose (`EXP-009a`) the extra speculative prefetches raised PCIe traffic (`0.42 → 7.18 MB/tok`) compared to plain Quest.
+- **Electrical Engineering (*Rate-Distortion & SNR Floor*):** Quantization noise behaves like channel noise vs signal-to-noise ratio (`~6 dB/bit`), predicting a cliff below `4 bits`.
+  - *Outcome:* Validated directly on `WikiText-2` (`EXP-009a`), where `KIVI-4bit` kept `KL = 0.0015` while dropping to **`2-bit` degraded KL `47.5×` worse** (`0.0719`)—locking our strict `>= 4-bit` default.
+- **Geology & Neuroscience (*Stratigraphy + Complementary Learning Systems*):** Inspired StrataKV's three-tier memory layout: a fast GPU "working-memory" LRU cache over compacted `4-bit` cold strata in Host RAM and NVMe.
+
+---
+
+## Verified Benchmarks & Figures
 
 ### Part A — Consumer 4 GB GPU (`GTX 1050 Ti sm_61` + `14.82 GiB` Host RAM)
-| Model | Baseline HF/All-GPU | StrataKV Peak Context | Peak VRAM | NIAH Recall | Decode Speedup |
+| Model | Standard Baseline | StrataKV Peak Context | Peak VRAM | Recall (NIAH) | Decode Speed (vs Dense Offload) |
 |---|---|---|---:|---:|---:|
 | **Qwen2.5-1.5B (FP16)** | Dense OOM / `0.95 tok/s` | **`100,006` tok** | `3.26 GiB` | PASS | **`12.400 tok/s`** (`TriForce` `1.99×`) |
 | **Qwen2.5-3B (NF4)** | Dense offload `0.869 tok/s` | **`100,006` tok** | **`2.39 GiB`** | **`24/24` (100%)** | **`8.790 tok/s`** (**`10.12×`**) |
-| **Qwen2.5-7B (Tiered 4-bit)** | Naive OOM @ `0` tok; `accelerate` OOM @ `2k` | **`100,006` tok** | **`3.19 GiB`** | **`18/18` (100%)** | **`3.951 tok/s`** (**`7.01×`**) |
-| **Qwen2.5-14B (Tiered 4-bit)** | Naive OOM @ `0` tok; `accelerate` SIGKILL | **`65,552` tok** | **`3.14 GiB`** | **`15/15` (100%)** | **`1.279 tok/s`** (**`6.34×`**) |
+| **Qwen2.5-7B (Tiered 4-bit)** | Naive OOM @ `0`; `accelerate` OOM @ `2k` | **`100,006` tok** | **`3.19 GiB`** | **`18/18` (100%)** | **`3.951 tok/s`** (**`7.01×`**) |
+| **Qwen2.5-14B (Tiered 4-bit)** | Naive OOM @ `0`; `accelerate` SIGKILL | **`65,552` tok** | **`3.14 GiB`** | **`15/15` (100%)** | **`1.279 tok/s`** (**`6.34×`**) |
 
 - **Non-NIAH Quality Audit (`EXP-009`, `Qwen2.5-3B` NF4):**
   - On `WikiText-2` (`8,192` + `256` tokens), `KIVI-4bit` (`dense`) holds **`PPL = 3.7029`**, **`KL = 0.001515`**, and **`97.27%`** top-1 token agreement vs `FP16` (`47.5×` lower KL than `2-bit`).
@@ -39,9 +83,10 @@ StrataKV's strict **`(8*k, 128)`** Mosaic-aligned `uint32` 8-nibble `KIVI-4bit` 
 
 ---
 
-## Honest Limitations & Engineering Takeaways
-- **Part A throughput vs feasibility:** Achieving `100k` up to `7B` (`3.95 tok/s`) and `65.5k` on `14B` (`1.28 tok/s`) on a 2016 `4 GB` PCIe Gen3 laptop GPU proves architectural feasibility under extreme VRAM limits, not datacenter-class decode speed. `14B @ 100k` cleanly hit the physical `14.82 GiB` Host RAM + swap ceiling (`HOST_OOM_SIGKILL`).
-- **Part B `batch=1` VPU overhead:** Fusing dequant + online softmax in TPU `VMEM` beats unfused XLA JAX 4-bit unpacking by **`3.88×`** at `100k` while saving **`2.91×` HBM**, though single-batch `uint32 -> float32` VPU unpacking (`0.858 ms`) still trails native MXU `BF16` DMA streaming (`0.527 ms`) at `batch=1`.
+## Honest Limitations & Practical Reality
+- **Feasibility vs speed on 2016 hardware:** Running `100k` context at `3.95 tok/s` (`7B`) or `65.5k` at `1.28 tok/s` (`14B`) on a 2016 `4 GB` laptop proves the memory hierarchy works without crashing—it is still slow for interactive daily chat on an old GPU, and `14B @ 100k` hits the physical `14.82 GiB` Host RAM + swap ceiling (`HOST_OOM_SIGKILL`).
+- **TPU `batch=1` trade-off:** Fusing dequant + online softmax in TPU `VMEM` beats unfused XLA JAX `4-bit` unpacking by **`3.88×`** at `100k` while saving **`2.91×` HBM**, though single-batch `uint32 -> float32` VPU unpacking (`0.858 ms`) still trails native MXU `BF16` DMA streaming (`0.527 ms`) at `batch=1`.
+- For an intuitive visual walkthrough of every experiment and failure mode, see [Plain-English & Novelty Guide](docs/NOVELTY_AND_PLAIN_ENGLISH_GUIDE.md).
 
 ---
 
